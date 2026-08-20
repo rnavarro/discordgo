@@ -278,10 +278,16 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 		}
 	case 429: // TOO MANY REQUESTS - Rate limiting
 		rl := TooManyRequests{}
-		err = Unmarshal(response, &rl)
-		if err != nil {
-			s.log(LogError, "rate limit unmarshal error, %s", err)
-			return
+		if unmarshalErr := Unmarshal(response, &rl); unmarshalErr != nil {
+			// Body wasn't valid JSON (empty, HTML error page, Cloudflare intercept, etc.).
+			// Fall back to the Retry-After header, defaulting to 1s if absent.
+			rl.RetryAfter = time.Second
+			if h := resp.Header.Get("Retry-After"); h != "" {
+				if secs, parseErr := strconv.ParseFloat(h, 64); parseErr == nil && secs > 0 {
+					rl.RetryAfter = time.Duration(secs * float64(time.Second))
+				}
+			}
+			s.log(LogWarning, "rate limit body unparseable (%s), retrying after %v", unmarshalErr, rl.RetryAfter)
 		}
 
 		if cfg.ShouldRetryOnRateLimit {
