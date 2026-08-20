@@ -94,6 +94,15 @@ func (e RateLimitError) Error() string {
 	return "Rate limit exceeded on " + e.URL + ", retry after " + e.RetryAfter.String()
 }
 
+// acceptedRetry holds the retry hint Discord sends alongside an HTTP 202.
+// Some endpoints, notably guild message search, answer 202 while a server side
+// index is still building and advertise in seconds when to come back.
+type acceptedRetry struct {
+	Code       int     `json:"code"`
+	Message    string  `json:"message"`
+	RetryAfter float64 `json:"retry_after"`
+}
+
 // RequestConfig is an HTTP request configuration.
 type RequestConfig struct {
 	Request                *http.Request
@@ -267,6 +276,23 @@ func (s *Session) RequestWithLockedBucket(method, urlStr, contentType string, b 
 	case http.StatusOK:
 	case http.StatusCreated:
 	case http.StatusNoContent:
+	case http.StatusAccepted:
+		// Discord answers 202 while a server side index is still building and
+		// advertises in the body when to come back. Honour that hint and retry,
+		// rather than surfacing a transient state as a hard error. A 202 without
+		// a usable hint keeps the old behaviour and becomes a REST error.
+		ar := acceptedRetry{}
+		if unmarshalErr := Unmarshal(response, &ar); unmarshalErr != nil || ar.RetryAfter <= 0 {
+			err = newRestError(req, resp, response)
+		} else if sequence < cfg.MaxRestRetries {
+			retryAfter := time.Duration(ar.RetryAfter * float64(time.Second))
+			s.log(LogInformational, "%s Accepted (%s), Retrying in %v...", urlStr, resp.Status, retryAfter)
+
+			time.Sleep(retryAfter)
+			response, err = s.RequestWithLockedBucket(method, urlStr, contentType, b, s.Ratelimiter.LockBucketObject(bucket), sequence+1, options...)
+		} else {
+			err = fmt.Errorf("Exceeded Max retries HTTP %s, %s", resp.Status, response)
+		}
 	case http.StatusBadGateway:
 		// Retry sending request if possible
 		if sequence < cfg.MaxRestRetries {
